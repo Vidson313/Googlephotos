@@ -1,0 +1,6 @@
+{
+  "name": "قاب یکتا — گالری یکپارچه گوگل فوتوز",
+  "description": "مدیریت و نمایش یکپارچه عکس‌ها و ویدئوهای ۴ اکانت گوگل فوتوز با جستجوی پیشرفته بر اساس چهره، مکان، تاریخ و دسته‌بندی هوشمند",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
