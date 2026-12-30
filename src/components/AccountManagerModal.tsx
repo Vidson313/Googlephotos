@@ -4,13 +4,16 @@ import {
   Copy,
   ExternalLink,
   Loader2,
+  Lock,
   Plus,
   RefreshCw,
+  ShieldCheck,
   Trash2,
   X,
 } from 'lucide-react';
 import type { MediaItem, OAuthConfig, PhotoAccount } from '../types/gallery';
 import { isTrustedOAuthOrigin, toPersianDigits } from '../utils/galleryLogic';
+import { formatLockoutDuration, validateNewPassword } from '../utils/vaultValidation';
 
 interface AccountManagerModalProps {
   isOpen: boolean;
@@ -23,6 +26,9 @@ interface AccountManagerModalProps {
   onRealAccountsChanged: () => Promise<void>;
   onImportGoogleItems: (items: MediaItem[]) => void;
   onDisconnectRealAccount: (accountId: string) => Promise<void>;
+  envManagedPassword: boolean;
+  onLockGallery: () => void;
+  onAuthExpired: () => void;
 }
 
 export function AccountManagerModal({
@@ -36,6 +42,9 @@ export function AccountManagerModal({
   onRealAccountsChanged,
   onImportGoogleItems,
   onDisconnectRealAccount,
+  envManagedPassword,
+  onLockGallery,
+  onAuthExpired,
 }: AccountManagerModalProps) {
   const [connecting, setConnecting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -43,6 +52,12 @@ export function AccountManagerModal({
   const [copiedUri, setCopiedUri] = useState(false);
   const [pickingAccountId, setPickingAccountId] = useState<string | null>(null);
   const [confirmDisconnect, setConfirmDisconnect] = useState<PhotoAccount | null>(null);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [changingPassword, setChangingPassword] = useState(false);
+  const [securityMessage, setSecurityMessage] = useState<string | null>(null);
+  const [securityError, setSecurityError] = useState<string | null>(null);
 
   const popupRef = useRef<Window | null>(null);
   const oauthPollRef = useRef<number | null>(null);
@@ -130,6 +145,10 @@ export function AccountManagerModal({
 
     try {
       const resp = await fetch('/api/auth/google/url', { credentials: 'include' });
+      if (resp.status === 401) {
+        onAuthExpired();
+        return;
+      }
       const data = (await resp.json()) as { url?: string; error?: string };
       if (!resp.ok || !data.url) {
         setConnecting(false);
@@ -249,6 +268,61 @@ export function AccountManagerModal({
     } catch {
       setPickingAccountId(null);
       setErrorMessage('خطا در ایجاد نشست انتخاب عکس گوگل فوتوز.');
+    }
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSecurityMessage(null);
+    setSecurityError(null);
+
+    if (!currentPassword) {
+      setSecurityError('لطفاً رمز عبور فعلی را وارد کنید.');
+      return;
+    }
+    const validationErr = validateNewPassword(newPassword, confirmNewPassword);
+    if (validationErr) {
+      setSecurityError(validationErr);
+      return;
+    }
+
+    setChangingPassword(true);
+    try {
+      const resp = await fetch('/api/vault/change-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ currentPassword, newPassword }),
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        error?: string;
+        code?: string;
+        retryAfterSec?: number;
+      };
+      if (resp.status === 401 && data.code === 'AUTH_REQUIRED') {
+        onAuthExpired();
+        return;
+      }
+      if (!resp.ok || !data.ok) {
+        if (resp.status === 429 && data.retryAfterSec) {
+          setSecurityError(
+            `تلاش‌های ناموفق زیاد بود. لطفاً پس از ${formatLockoutDuration(data.retryAfterSec)} دوباره امتحان کنید.`,
+          );
+        } else {
+          setSecurityError(data.error || 'تغییر رمز عبور انجام نشد.');
+        }
+        return;
+      }
+
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setSecurityMessage('رمز عبور با موفقیت تغییر کرد و سایر نشست‌های باز باطل شدند.');
+    } catch {
+      setSecurityError('خطا در ارتباط با سرور هنگام تغییر رمز عبور.');
+    } finally {
+      setChangingPassword(false);
     }
   };
 
@@ -472,6 +546,112 @@ export function AccountManagerModal({
             </div>
           </div>
         )}
+
+        {/* Security & Vault Password Controls */}
+        <div className="mt-6 border-t border-[#E5E7EB] pt-5 dark:border-[#1F242D]">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-[#2563EB] dark:text-[#60A5FA]" />
+              <h3 className="text-sm font-semibold text-[#111827] dark:text-[#F3F4F6]">
+                امنیت و رمز عبور گالری
+              </h3>
+            </div>
+            <button
+              type="button"
+              onClick={onLockGallery}
+              className="flex items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-[#E5E7EB] px-3 py-1.5 text-xs font-medium text-[#374151] hover:bg-[#F3F4F6] dark:border-[#2C3340] dark:text-[#D1D5DB] dark:hover:bg-[#1E242E]"
+            >
+              <Lock className="h-3.5 w-3.5" />
+              قفل کردن گالری
+            </button>
+          </div>
+
+          {envManagedPassword ? (
+            <p className="mt-3 rounded-xl border border-[#E5E7EB] bg-[#F8FAFC] px-4 py-3 text-xs leading-6 text-[#4B5563] dark:border-[#262C36] dark:bg-[#161B23] dark:text-[#9CA3AF]">
+              رمز عبور گالری از طریق متغیر{' '}
+              <code className="font-mono" dir="ltr">GALLERY_ACCESS_PASSWORD</code> در بخش{' '}
+              <span className="font-medium" dir="ltr">Settings &gt; Secrets</span> مدیریت می‌شود.
+            </p>
+          ) : (
+            <form onSubmit={handleChangePassword} className="mt-3 space-y-3 rounded-xl border border-[#E5E7EB] bg-[#F8FAFC] p-4 dark:border-[#262C36] dark:bg-[#161B23]">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  <label
+                    htmlFor="current-vault-password"
+                    className="mb-1 block text-[11px] font-medium text-[#4B5563] dark:text-[#9CA3AF]"
+                  >
+                    رمز عبور فعلی
+                  </label>
+                  <input
+                    id="current-vault-password"
+                    type="password"
+                    autoComplete="current-password"
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    dir="ltr"
+                    className="w-full rounded-lg border border-[#D1D5DB] bg-white px-3 py-2 text-xs text-[#111827] dark:border-[#323A49] dark:bg-[#0F1217] dark:text-[#F3F4F6]"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="new-vault-password"
+                    className="mb-1 block text-[11px] font-medium text-[#4B5563] dark:text-[#9CA3AF]"
+                  >
+                    رمز جدید (حداقل ۸ کاراکتر)
+                  </label>
+                  <input
+                    id="new-vault-password"
+                    type="password"
+                    autoComplete="new-password"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    dir="ltr"
+                    className="w-full rounded-lg border border-[#D1D5DB] bg-white px-3 py-2 text-xs text-[#111827] dark:border-[#323A49] dark:bg-[#0F1217] dark:text-[#F3F4F6]"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="confirm-new-vault-password"
+                    className="mb-1 block text-[11px] font-medium text-[#4B5563] dark:text-[#9CA3AF]"
+                  >
+                    تکرار رمز جدید
+                  </label>
+                  <input
+                    id="confirm-new-vault-password"
+                    type="password"
+                    autoComplete="new-password"
+                    value={confirmNewPassword}
+                    onChange={(e) => setConfirmNewPassword(e.target.value)}
+                    dir="ltr"
+                    className="w-full rounded-lg border border-[#D1D5DB] bg-white px-3 py-2 text-xs text-[#111827] dark:border-[#323A49] dark:bg-[#0F1217] dark:text-[#F3F4F6]"
+                  />
+                </div>
+              </div>
+
+              {securityMessage && (
+                <p className="text-xs font-medium text-[#065F46] dark:text-[#6EE7B7]" role="status">
+                  {securityMessage}
+                </p>
+              )}
+              {securityError && (
+                <p className="text-xs font-medium text-[#B91C1C] dark:text-[#FCA5A5]" role="alert">
+                  {securityError}
+                </p>
+              )}
+
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={changingPassword}
+                  className="flex items-center gap-1.5 rounded-lg bg-[#111827] px-4 py-2 text-xs font-medium text-white hover:bg-[#1F2937] disabled:opacity-60 dark:bg-[#F3F4F6] dark:text-[#0B0D10] dark:hover:bg-[#E5E7EB]"
+                >
+                  {changingPassword && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  به‌روزرسانی رمز عبور
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
       </div>
     </div>
   );

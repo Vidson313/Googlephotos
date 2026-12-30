@@ -24,6 +24,21 @@ import {
   analyzeMediaWithGemini,
   parseSearchQueryWithGemini,
 } from './server/geminiService.ts';
+import {
+  AUTH_COOKIE_NAME,
+  changeVaultPassword,
+  clearLoginAttempts,
+  createAuthSession,
+  getRateLimitStatus,
+  isEnvPasswordManaged,
+  isVaultInitialized,
+  recordFailedLoginAttempt,
+  revokeAllAuthSessions,
+  revokeAuthSession,
+  setupInitialVaultPassword,
+  validateAuthSession,
+  verifyVaultPassword,
+} from './server/vaultAuth.ts';
 
 const GOOGLE_AUTHORIZE_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -56,6 +71,53 @@ const STATE_COOKIE_OPTIONS = {
   path: '/auth/callback',
 };
 
+const AUTH_COOKIE_OPTIONS = {
+  httpOnly: true,
+  secure: true,
+  sameSite: 'none' as const,
+  path: '/',
+};
+
+const AUTH_COOKIE_MAX_AGE_MS = 12 * 60 * 60 * 1000;
+
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+app.use('/api/vault', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
+
+function getClientRateLimitKey(req: express.Request): string {
+  return req.ip || 'global';
+}
+
+function getAuthenticatedSessionId(req: express.Request): string | undefined {
+  return (req as express.Request & { gallerySessionId?: string }).gallerySessionId;
+}
+
+function requireGalleryAuth(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+): void {
+  const token = req.cookies?.[AUTH_COOKIE_NAME] as string | undefined;
+  const session = validateAuthSession(token);
+  if (!session) {
+    res.status(401).json({
+      error: 'لطفاً ابتدا وارد گالری شوید',
+      code: 'AUTH_REQUIRED',
+    });
+    return;
+  }
+  (req as express.Request & { gallerySessionId?: string }).gallerySessionId =
+    session.ownerSessionId;
+  next();
+}
+
 function getOrCreateSessionId(req: express.Request, res: express.Response): string {
   const existing = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
   if (existing && /^[a-f0-9]{64}$/.test(existing)) {
@@ -71,7 +133,149 @@ function getOrCreateSessionId(req: express.Request, res: express.Response): stri
   return sid;
 }
 
-app.get('/api/auth/config', (_req, res) => {
+app.get('/api/vault/status', (req, res) => {
+  const token = req.cookies?.[AUTH_COOKIE_NAME] as string | undefined;
+  const authenticated = Boolean(validateAuthSession(token));
+  const rate = getRateLimitStatus(getClientRateLimitKey(req));
+  res.json({
+    initialized: isVaultInitialized(),
+    authenticated,
+    envManaged: isEnvPasswordManaged(),
+    lockedOutSeconds: rate.blocked ? rate.retryAfterSec : 0,
+  });
+});
+
+app.post('/api/vault/setup', (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin, req.headers.host)) {
+    res.status(403).json({ error: 'درخواست از مبدأ غیرمجاز رد شد.' });
+    return;
+  }
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const result = setupInitialVaultPassword(password);
+  if (!result.ok) {
+    res.status(isVaultInitialized() ? 409 : 400).json({ error: result.error });
+    return;
+  }
+  clearLoginAttempts(getClientRateLimitKey(req));
+  const sessionId = getOrCreateSessionId(req, res);
+  const authToken = createAuthSession(sessionId);
+  res.cookie(AUTH_COOKIE_NAME, authToken, {
+    ...AUTH_COOKIE_OPTIONS,
+    maxAge: AUTH_COOKIE_MAX_AGE_MS,
+  });
+  res.json({ ok: true });
+});
+
+app.post('/api/vault/login', (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin, req.headers.host)) {
+    res.status(403).json({ error: 'درخواست از مبدأ غیرمجاز رد شد.' });
+    return;
+  }
+  if (!isVaultInitialized()) {
+    res.status(409).json({
+      error: 'هنوز رمز عبوری برای گالری تنظیم نشده است.',
+      code: 'VAULT_NOT_INITIALIZED',
+    });
+    return;
+  }
+
+  const rateKey = getClientRateLimitKey(req);
+  const status = getRateLimitStatus(rateKey);
+  if (status.blocked) {
+    res.status(429).json({
+      error: 'تعداد تلاش‌های ناموفق بیش از حد مجاز است. لطفاً کمی بعد دوباره تلاش کنید.',
+      retryAfterSec: status.retryAfterSec,
+    });
+    return;
+  }
+
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!verifyVaultPassword(password)) {
+    const failed = recordFailedLoginAttempt(rateKey);
+    if (failed.blocked) {
+      res.status(429).json({
+        error: 'تعداد تلاش‌های ناموفق بیش از حد مجاز است. ورود موقتاً قفل شد.',
+        retryAfterSec: failed.retryAfterSec,
+      });
+      return;
+    }
+    res.status(401).json({ error: 'رمز عبور نادرست است.' });
+    return;
+  }
+
+  clearLoginAttempts(rateKey);
+  const sessionId = getOrCreateSessionId(req, res);
+  const authToken = createAuthSession(sessionId);
+  res.cookie(AUTH_COOKIE_NAME, authToken, {
+    ...AUTH_COOKIE_OPTIONS,
+    maxAge: AUTH_COOKIE_MAX_AGE_MS,
+  });
+  res.json({ ok: true });
+});
+
+app.post('/api/vault/logout', (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin, req.headers.host)) {
+    res.status(403).json({ error: 'درخواست از مبدأ غیرمجاز رد شد.' });
+    return;
+  }
+  const token = req.cookies?.[AUTH_COOKIE_NAME] as string | undefined;
+  revokeAuthSession(token);
+  res.clearCookie(AUTH_COOKIE_NAME, AUTH_COOKIE_OPTIONS);
+  res.json({ ok: true });
+});
+
+app.post('/api/vault/change-password', requireGalleryAuth, (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin, req.headers.host)) {
+    res.status(403).json({ error: 'درخواست از مبدأ غیرمجاز رد شد.' });
+    return;
+  }
+  const rateKey = `chg:${getClientRateLimitKey(req)}`;
+  const status = getRateLimitStatus(rateKey);
+  if (status.blocked) {
+    res.status(429).json({
+      error: 'تعداد تلاش‌های ناموفق بیش از حد مجاز است. لطفاً کمی بعد دوباره تلاش کنید.',
+      retryAfterSec: status.retryAfterSec,
+    });
+    return;
+  }
+
+  const currentPassword =
+    typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+
+  const result = changeVaultPassword(currentPassword, newPassword);
+  if (!result.ok) {
+    if (result.error === 'رمز عبور فعلی نادرست است.') {
+      const failed = recordFailedLoginAttempt(rateKey);
+      if (failed.blocked) {
+        res.status(429).json({
+          error: 'تعداد تلاش‌های ناموفق بیش از حد مجاز است. لطفاً کمی بعد دوباره تلاش کنید.',
+          retryAfterSec: failed.retryAfterSec,
+        });
+        return;
+      }
+      res.status(401).json({ error: result.error });
+      return;
+    }
+    res.status(400).json({ error: result.error });
+    return;
+  }
+
+  clearLoginAttempts(rateKey);
+  clearLoginAttempts(getClientRateLimitKey(req));
+  revokeAllAuthSessions();
+
+  const sessionId = getAuthenticatedSessionId(req) || getOrCreateSessionId(req, res);
+  const freshToken = createAuthSession(sessionId);
+  res.cookie(AUTH_COOKIE_NAME, freshToken, {
+    ...AUTH_COOKIE_OPTIONS,
+    maxAge: AUTH_COOKIE_MAX_AGE_MS,
+  });
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/config', requireGalleryAuth, (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const config = getGoogleOAuthConfig();
   res.json({
     configured: config.configured,
@@ -79,7 +283,8 @@ app.get('/api/auth/config', (_req, res) => {
   });
 });
 
-app.get('/api/auth/google/url', (req, res) => {
+app.get('/api/auth/google/url', requireGalleryAuth, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const config = getGoogleOAuthConfig();
   if (!config.configured) {
     res.status(503).json({
@@ -91,7 +296,7 @@ app.get('/api/auth/google/url', (req, res) => {
     return;
   }
 
-  const sessionId = getOrCreateSessionId(req, res);
+  const sessionId = getAuthenticatedSessionId(req) || getOrCreateSessionId(req, res);
   const { state, nonce } = createOAuthState(sessionId);
 
   res.cookie(STATE_COOKIE_NAME, nonce, {
@@ -199,8 +404,9 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
   }
 });
 
-app.get('/api/accounts', (req, res) => {
-  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+app.get('/api/accounts', requireGalleryAuth, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const sid = getAuthenticatedSessionId(req);
   const vault = getSessionVault(sid);
   const accounts = vault
     ? Array.from(vault.accounts.values())
@@ -210,12 +416,12 @@ app.get('/api/accounts', (req, res) => {
   res.json({ accounts });
 });
 
-app.delete('/api/accounts/:accountId', (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin)) {
+app.delete('/api/accounts/:accountId', requireGalleryAuth, (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin, req.headers.host)) {
     res.status(403).json({ error: 'Forbidden origin' });
     return;
   }
-  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const sid = getAuthenticatedSessionId(req);
   const vault = getSessionVault(sid);
   if (!vault) {
     res.status(404).json({ error: 'Account not found' });
@@ -229,12 +435,12 @@ app.delete('/api/accounts/:accountId', (req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/accounts/:accountId/picker/session', async (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin)) {
+app.post('/api/accounts/:accountId/picker/session', requireGalleryAuth, async (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin, req.headers.host)) {
     res.status(403).json({ error: 'Forbidden origin' });
     return;
   }
-  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const sid = getAuthenticatedSessionId(req);
   if (!sid) {
     res.status(401).json({ error: 'نشست کاربری معتبر نیست' });
     return;
@@ -298,8 +504,8 @@ interface PickedMediaItemResponse {
   };
 }
 
-app.get('/api/accounts/:accountId/picker/session/:sessionId', async (req, res) => {
-  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+app.get('/api/accounts/:accountId/picker/session/:sessionId', requireGalleryAuth, async (req, res) => {
+  const sid = getAuthenticatedSessionId(req);
   const vault = getSessionVault(sid);
   if (!sid || !vault) {
     res.status(401).json({ error: 'نشست کاربری معتبر نیست' });
@@ -420,8 +626,8 @@ app.get('/api/accounts/:accountId/picker/session/:sessionId', async (req, res) =
   }
 });
 
-app.get('/api/photos/proxy', async (req, res) => {
-  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+app.get('/api/photos/proxy', requireGalleryAuth, async (req, res) => {
+  const sid = getAuthenticatedSessionId(req);
   const vault = getSessionVault(sid);
   const key = typeof req.query['key'] === 'string' ? req.query['key'] : '';
   const size = typeof req.query['size'] === 'string' ? req.query['size'] : 'w960-h960';
@@ -473,7 +679,11 @@ app.get('/api/photos/proxy', async (req, res) => {
   }
 });
 
-app.post('/api/ai/analyze-media', async (req, res) => {
+app.post('/api/ai/analyze-media', requireGalleryAuth, async (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin, req.headers.host)) {
+    res.status(403).json({ error: 'درخواست از مبدأ غیرمجاز رد شد.' });
+    return;
+  }
   try {
     const { imageBase64, mimeType, fileName } = req.body as {
       imageBase64?: string;
@@ -499,7 +709,11 @@ app.post('/api/ai/analyze-media', async (req, res) => {
   }
 });
 
-app.post('/api/ai/parse-search', async (req, res) => {
+app.post('/api/ai/parse-search', requireGalleryAuth, async (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin, req.headers.host)) {
+    res.status(403).json({ error: 'درخواست از مبدأ غیرمجاز رد شد.' });
+    return;
+  }
   try {
     const { query, people, locations } = req.body as {
       query?: string;

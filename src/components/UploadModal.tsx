@@ -76,6 +76,7 @@ export function UploadModal({ isOpen, onClose, accounts, onAddMedia }: UploadMod
       const resp = await fetch('/api/ai/analyze-media', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({
           imageBase64: previewUrl,
           mimeType: selectedFile.type,

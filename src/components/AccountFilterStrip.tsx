@@ -1,4 +1,4 @@
-import { Moon, Sun, Upload } from 'lucide-react';
+import { Lock, Moon, Sun, Upload } from 'lucide-react';
 import type { PhotoAccount } from '../types/gallery';
 import { toPersianDigits } from '../utils/galleryLogic';
 
@@ -11,6 +11,7 @@ interface AccountFilterStripProps {
   onOpenUpload: () => void;
   darkMode: boolean;
   onToggleDarkMode: () => void;
+  onLockGallery: () => void;
   totalItemsCount: number;
 }
 
@@ -23,6 +24,7 @@ export function AccountFilterStrip({
   onOpenUpload,
   darkMode,
   onToggleDarkMode,
+  onLockGallery,
   totalItemsCount,
 }: AccountFilterStripProps) {
   const allSelected = selectedAccountIds.length === 0;
@@ -84,6 +86,16 @@ export function AccountFilterStrip({
         >
           <Upload className="h-3.5 w-3.5" />
           افزودن فایل
+        </button>
+
+        <button
+          type="button"
+          onClick={onLockGallery}
+          className="flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-[#E5E7EB] bg-white px-3 py-2 text-xs font-medium text-[#374151] hover:bg-[#F3F4F6] transition-colors dark:border-[#262C36] dark:bg-[#13171E] dark:text-[#D1D5DB] dark:hover:bg-[#1C222C]"
+          title="قفل فوری گالری"
+        >
+          <Lock className="h-3.5 w-3.5" />
+          قفل گالری
         </button>
 
         <button

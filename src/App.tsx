@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Loader2 } from 'lucide-react';
 import { TopBar } from './components/TopBar';
 import { AccountFilterStrip } from './components/AccountFilterStrip';
 import { SearchToolbar } from './components/SearchToolbar';
@@ -9,6 +10,7 @@ import { CategoriesExplorer } from './components/CategoriesExplorer';
 import { LightboxModal } from './components/LightboxModal';
 import { AccountManagerModal } from './components/AccountManagerModal';
 import { UploadModal } from './components/UploadModal';
+import { VaultLockScreen } from './components/VaultLockScreen';
 import {
   SAMPLE_ACCOUNTS,
   SAMPLE_MEDIA_ITEMS,
@@ -44,6 +46,13 @@ interface ServerAccountDto {
   syncedCount: number;
 }
 
+interface VaultStatusDto {
+  initialized: boolean;
+  authenticated: boolean;
+  envManaged: boolean;
+  lockedOutSeconds: number;
+}
+
 const STORAGE_FAVORITES_KEY = 'ghab_yekta_favorites_v1';
 const STORAGE_THEME_KEY = 'ghab_yekta_theme_v1';
 
@@ -56,6 +65,7 @@ export default function App() {
     }
   });
 
+  const [vaultStatus, setVaultStatus] = useState<VaultStatusDto | null>(null);
   const [activeView, setActiveView] = useState<ActiveView>('all');
   const [filters, setFilters] = useState<GalleryFilters>(DEFAULT_FILTERS);
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -99,9 +109,69 @@ export default function App() {
     }
   }, [favoriteOverrides]);
 
+  const clearSensitiveState = useCallback(() => {
+    setRealAccounts([]);
+    setImportedMedia([]);
+    setOauthConfig(null);
+    setLightboxItem(null);
+    setAccountsModalOpen(false);
+    setUploadModalOpen(false);
+    setAiExplanation(null);
+    setAiError(null);
+    setFilters(DEFAULT_FILTERS);
+  }, []);
+
+  const fetchVaultStatus = useCallback(async () => {
+    try {
+      const resp = await fetch('/api/vault/status', { credentials: 'include' });
+      if (!resp.ok) {
+        setVaultStatus({
+          initialized: true,
+          authenticated: false,
+          envManaged: false,
+          lockedOutSeconds: 0,
+        });
+        return;
+      }
+      const data = (await resp.json()) as VaultStatusDto;
+      setVaultStatus(data);
+      if (!data.authenticated) {
+        clearSensitiveState();
+      }
+    } catch {
+      setVaultStatus({
+        initialized: true,
+        authenticated: false,
+        envManaged: false,
+        lockedOutSeconds: 0,
+      });
+    }
+  }, [clearSensitiveState]);
+
+  const handleAuthExpired = useCallback(() => {
+    clearSensitiveState();
+    void fetchVaultStatus();
+  }, [clearSensitiveState, fetchVaultStatus]);
+
+  const handleLockGallery = useCallback(async () => {
+    try {
+      await fetch('/api/vault/logout', {
+        method: 'POST',
+        credentials: 'include',
+      });
+    } finally {
+      clearSensitiveState();
+      await fetchVaultStatus();
+    }
+  }, [clearSensitiveState, fetchVaultStatus]);
+
   const fetchRealAccounts = useCallback(async () => {
     try {
       const resp = await fetch('/api/accounts', { credentials: 'include' });
+      if (resp.status === 401) {
+        handleAuthExpired();
+        return;
+      }
       if (!resp.ok) return;
       const data = (await resp.json()) as { accounts?: ServerAccountDto[] };
       const mapped: PhotoAccount[] = (data.accounts ?? []).map((acc) => ({
@@ -118,17 +188,28 @@ export default function App() {
     } catch {
       // Server may be offline momentarily; keep UI responsive
     }
-  }, []);
+  }, [handleAuthExpired]);
 
   useEffect(() => {
-    fetch('/api/auth/config')
-      .then((r) => (r.ok ? r.json() : null))
+    void fetchVaultStatus();
+  }, [fetchVaultStatus]);
+
+  useEffect(() => {
+    if (!vaultStatus?.authenticated) return;
+    fetch('/api/auth/config', { credentials: 'include' })
+      .then((r) => {
+        if (r.status === 401) {
+          handleAuthExpired();
+          return null;
+        }
+        return r.ok ? r.json() : null;
+      })
       .then((cfg: OAuthConfig | null) => {
         if (cfg) setOauthConfig(cfg);
       })
       .catch(() => {});
-    fetchRealAccounts();
-  }, [fetchRealAccounts]);
+    void fetchRealAccounts();
+  }, [vaultStatus?.authenticated, fetchRealAccounts, handleAuthExpired]);
 
   const allAccounts = useMemo<PhotoAccount[]>(() => {
     return includeSampleAccounts ? [...realAccounts, ...SAMPLE_ACCOUNTS] : [...realAccounts];
@@ -261,12 +342,17 @@ export default function App() {
       const resp = await fetch('/api/ai/parse-search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({
           query,
           people: SAMPLE_PEOPLE.map((p) => p.name),
           locations: availableLocations,
         }),
       });
+      if (resp.status === 401) {
+        handleAuthExpired();
+        return;
+      }
       const data = (await resp.json()) as { filters?: AiSearchFilters; error?: string };
       if (!resp.ok || !data.filters) {
         throw new Error(data.error || 'سرویس جستجوی هوشمند در دسترس نیست.');
@@ -303,10 +389,31 @@ export default function App() {
     } finally {
       setIsAiSearching(false);
     }
-  }, [filters.searchQuery, availableLocations]);
+  }, [filters.searchQuery, availableLocations, handleAuthExpired]);
 
   const totalPhotos = allMediaItems.filter((m) => m.mediaType === 'photo').length;
   const totalVideos = allMediaItems.filter((m) => m.mediaType === 'video').length;
+
+  if (vaultStatus === null) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#F8F9FB] text-[#6B7280] dark:bg-[#0B0D10] dark:text-[#9CA3AF]">
+        <Loader2 className="h-6 w-6 animate-spin" aria-label="در حال بررسی وضعیت امنیت گالری" />
+      </div>
+    );
+  }
+
+  if (!vaultStatus.authenticated) {
+    return (
+      <VaultLockScreen
+        initialized={vaultStatus.initialized}
+        envManaged={vaultStatus.envManaged}
+        initialLockedOutSeconds={vaultStatus.lockedOutSeconds}
+        darkMode={darkMode}
+        onToggleDarkMode={() => setDarkMode((prev) => !prev)}
+        onAuthenticated={fetchVaultStatus}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#F8F9FB] text-[#111827] dark:bg-[#0B0D10] dark:text-[#F3F4F6]">
@@ -351,6 +458,7 @@ export default function App() {
           onOpenUpload={() => setUploadModalOpen(true)}
           darkMode={darkMode}
           onToggleDarkMode={() => setDarkMode((prev) => !prev)}
+          onLockGallery={handleLockGallery}
           totalItemsCount={allMediaItems.length}
         />
 
@@ -440,6 +548,9 @@ export default function App() {
         onRealAccountsChanged={fetchRealAccounts}
         onImportGoogleItems={handleImportGoogleItems}
         onDisconnectRealAccount={handleDisconnectRealAccount}
+        envManagedPassword={vaultStatus.envManaged}
+        onLockGallery={handleLockGallery}
+        onAuthExpired={handleAuthExpired}
       />
 
       <UploadModal

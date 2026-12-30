@@ -61,10 +61,26 @@ export function getExpectedOrigin(): string {
   return new URL(getAppUrl()).origin;
 }
 
-export function isAllowedRequestOrigin(originHeader: string | undefined): boolean {
+export function isAllowedRequestOrigin(
+  originHeader: string | undefined,
+  requestHost?: string,
+): boolean {
   if (!originHeader) return false;
   try {
-    return originHeader === getExpectedOrigin();
+    const parsedOrigin = new URL(originHeader);
+    if (parsedOrigin.origin === getExpectedOrigin()) {
+      return true;
+    }
+    if (requestHost && parsedOrigin.host.toLowerCase() === requestHost.toLowerCase()) {
+      const isHttps = parsedOrigin.protocol === 'https:';
+      const isLocalLoopback =
+        parsedOrigin.protocol === 'http:' &&
+        (parsedOrigin.hostname === 'localhost' || parsedOrigin.hostname === '127.0.0.1');
+      if (isHttps || isLocalLoopback) {
+        return true;
+      }
+    }
+    return false;
   } catch {
     return false;
   }
